@@ -10,6 +10,7 @@ import pytest
 
 from astrbot.core.agent.config_store import AgentConfigStore
 from astrbot.core.astr_agent_runtime.main_agent.subagent import apply_subagents
+from astrbot.core.astr_agent_runtime.tools.subagent import SendAgentMessageTool
 from astrbot.core.config.agent import normalize_agent
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.db.migration.migra_agent_configs import migrate_agent_configs
@@ -107,6 +108,119 @@ async def test_profile_selection_is_enforced_in_prompt_and_spawn(environment):
 
 
 @pytest.mark.asyncio
+async def test_profile_can_disable_generic_subagents(environment):
+    env = environment
+    generic = await env.native.spawn_agent(
+        env.root, [{"type": "plain", "text": "Generic task"}]
+    )
+    await env.service.wait(env.root, [generic["agent_id"]], 2000, "all")
+    assert generic["config_id"] is None
+
+    first = await env.save_agent("Researcher", runtime="memory")
+    second = await env.save_agent("Coder", runtime="memory")
+    env.config["allow_generic"] = False
+
+    request = ProviderRequest(conversation=env.conversation)
+    await apply_subagents(request, env.context, env.event, runtime=env.native)
+    assert "omit config_id for a generic native worker" not in request.system_prompt
+    assert "config_id is required" in request.system_prompt
+    assert first.config_id in request.system_prompt
+    assert second.config_id in request.system_prompt
+    assert "Pass config_id" in request.func_tool.get_tool("spawn_agent").description
+    spawn_schema = next(
+        item
+        for item in request.func_tool.openai_schema()
+        if item["function"]["name"] == "spawn_agent"
+    )
+    assert "Required reusable agent spec ID" in (
+        spawn_schema["function"]["parameters"]["properties"]["config_id"]["description"]
+    )
+    with pytest.raises(ValueError, match="config_id is required") as ambiguous:
+        await env.native.spawn_agent(env.root, [{"type": "plain", "text": "Task"}])
+    assert first.name in str(ambiguous.value)
+    assert second.name in str(ambiguous.value)
+
+    with pytest.raises(ValueError, match="Generic workers are disabled"):
+        await SendAgentMessageTool().call(
+            env.wrapper,
+            generic["agent_id"],
+            [{"type": "plain", "text": "Follow up"}],
+        )
+    generic_record = env.store.get(generic["agent_id"], env.scope)
+    assert len(generic_record.turns) == 1
+    assert (await env.service.result(env.root, generic["agent_id"]))[
+        "agent_id"
+    ] == generic["agent_id"]
+    await env.service.cancel(env.root, generic["agent_id"])
+
+    explicit = await env.native.spawn_agent(
+        env.root,
+        [{"type": "plain", "text": "Research"}],
+        config_id=first.config_id,
+    )
+    assert explicit["config_id"] == first.config_id
+    await env.service.wait(env.root, [explicit["agent_id"]], 2000, "all")
+    await SendAgentMessageTool().call(
+        env.wrapper,
+        explicit["agent_id"],
+        [{"type": "plain", "text": "More research"}],
+    )
+    await env.service.wait(env.root, [explicit["agent_id"]], 2000, "all")
+
+    first.enabled = False
+    await env.agent_configs.save(first)
+    with pytest.raises(ValueError, match="disabled"):
+        await env.native.spawn_agent(
+            env.root,
+            [{"type": "plain", "text": "Explicit disabled"}],
+            config_id=first.config_id,
+        )
+    with pytest.raises(ValueError, match="config_id is required") as partial:
+        await env.native.spawn_agent(env.root, [{"type": "plain", "text": "Task"}])
+    assert second.config_id in str(partial.value)
+    assert first.config_id not in str(partial.value)
+
+    env.config["config_ids"] = [second.config_id]
+    single_request = ProviderRequest(conversation=env.conversation)
+    await apply_subagents(single_request, env.context, env.event, runtime=env.native)
+    assert "only configured specialized agent" in single_request.system_prompt
+    auto_bound = await env.native.spawn_agent(
+        env.root, [{"type": "plain", "text": "Auto task"}]
+    )
+    assert auto_bound["config_id"] == second.config_id
+    assert env.store.get(auto_bound["agent_id"], env.scope).options["config_id"] == (
+        second.config_id
+    )
+    await env.service.wait(env.root, [auto_bound["agent_id"]], 2000, "all")
+
+    second.enabled = False
+    await env.agent_configs.save(second)
+    none_request = ProviderRequest(conversation=env.conversation)
+    await apply_subagents(none_request, env.context, env.event, runtime=env.native)
+    assert "no agent is available for delegation" in none_request.system_prompt
+    assert "Delegation is unavailable" in (
+        none_request.func_tool.get_tool("spawn_agent").description
+    )
+    with pytest.raises(ValueError, match="no specialized agent configuration"):
+        await env.native.spawn_agent(env.root, [{"type": "plain", "text": "Task"}])
+
+
+def test_agent_config_allow_generic_must_be_boolean():
+    base = {
+        "runtime": "astrbot",
+        "config": {"subagents": {"enabled": True, "allow_generic": False}},
+    }
+    assert normalize_agent(base)["config"]["subagents"]["allow_generic"] is False
+    with pytest.raises(ValueError, match="allow_generic"):
+        normalize_agent(
+            {
+                "runtime": "astrbot",
+                "config": {"subagents": {"enabled": True, "allow_generic": "no"}},
+            }
+        )
+
+
+@pytest.mark.asyncio
 async def test_different_profiles_resolve_their_own_selection(environment):
     env = environment
     chosen = await env.save_agent("Only A", runtime="memory")
@@ -171,6 +285,7 @@ async def test_config_migration_keeps_source_on_failure_and_is_idempotent(
     selection = profiles[0]["agent"]["config"]["subagents"]
     assert selection == {
         "enabled": True,
+        "allow_generic": True,
         "config_ids": selection["config_ids"],
         "max_concurrent_agents": 2,
         "task_timeout": 123,

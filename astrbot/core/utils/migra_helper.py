@@ -421,6 +421,7 @@ def migrate_config_on_load(config: dict[str, Any], config_path: Path) -> bool:
             "enabled": legacy_agents.get(
                 "main_enable", legacy_agents.get("enable", False)
             ),
+            "allow_generic": True,
             "config_ids": [
                 str(uuid5(NAMESPACE_URL, "astrbot:agent-config:" + item["name"]))
                 for item in legacy_agents.get("agents", [])

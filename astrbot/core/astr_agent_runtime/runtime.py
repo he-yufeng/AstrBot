@@ -14,6 +14,7 @@ from .delegated_session import DelegatedAgentInput, DelegatedAgentSession
 from .main_session import MainAgentSession
 
 if TYPE_CHECKING:
+    from astrbot.core.agent.config import StoredAgentConfig
     from astrbot.core.agent.config_store import AgentConfigStore
     from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
     from astrbot.core.astr_agent_runtime.subagents.service import SubAgentService
@@ -72,6 +73,29 @@ class AstrAgentRuntime(AgentRuntime):
         """
         return list(config.get("subagents", {}).get("config_ids", []))
 
+    async def available_subagent_configs(self, policy: dict) -> list[StoredAgentConfig]:
+        """List selected specialized agents that are enabled and runnable.
+
+        Args:
+            policy: Native subagent policy with selected config IDs.
+
+        Returns:
+            Enabled stored configurations whose runtimes are registered.
+        """
+        available = []
+        for config_id in policy.get("config_ids", []):
+            agent_config = await self.agent_configs.get(config_id)
+            if not agent_config.enabled:
+                continue
+            if agent_config.runtime not in self.subagents.runtimes:
+                logger.warning(
+                    f"Skipping subagent configuration {agent_config.config_id}: "
+                    f"runtime {agent_config.runtime!r} is unavailable"
+                )
+                continue
+            available.append(agent_config)
+        return available
+
     async def spawn_agent(
         self,
         context: SubAgentContext,
@@ -112,6 +136,29 @@ class AstrAgentRuntime(AgentRuntime):
             agent_config = await self.agent_configs.get(config_id)
             if not agent_config.enabled:
                 raise ValueError(f"Agent configuration is disabled: {config_id}")
+            selected_runtime, selected_config = (
+                agent_config.runtime,
+                agent_config.config,
+            )
+            name = name or agent_config.name
+        elif not policy.get("allow_generic", True):
+            available = await self.available_subagent_configs(policy)
+            if not available:
+                raise ValueError(
+                    "Generic workers are disabled for this profile and no "
+                    "specialized agent configuration is available"
+                )
+            selected_ids = list(dict.fromkeys(policy.get("config_ids", [])))
+            if len(selected_ids) > 1:
+                choices = ", ".join(
+                    f"{item.name} ({item.config_id})" for item in available
+                )
+                raise ValueError(
+                    "Generic workers are disabled for this profile; config_id "
+                    f"is required, choose one of: {choices}"
+                )
+            agent_config = available[0]
+            config_id = agent_config.config_id
             selected_runtime, selected_config = (
                 agent_config.runtime,
                 agent_config.config,

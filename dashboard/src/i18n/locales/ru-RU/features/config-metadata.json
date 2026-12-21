@@ -10,6 +10,10 @@
           "description": "Enable Subagents",
           "hint": "Allow AstrBot to create generic or specialized subagents when appropriate to complete tasks."
         },
+        "allow_generic": {
+          "description": "Allow Generic Subagents",
+          "hint": "When disabled, the main agent can delegate only to selected, enabled specialized agents whose runtime is available. If only one specialized agent is selected and available, omitting config_id selects it; if multiple are selected and at least one is available, omitting config_id fails. Default: enabled."
+        },
         "config_ids": {
           "hint": "Configure specialized subagents with their own personas, toolsets, and other settings. Even without configuring any, AstrBot dynamically creates generic subagents when needed to complete tasks.",
               "description": "Specialized Agent Configurations"

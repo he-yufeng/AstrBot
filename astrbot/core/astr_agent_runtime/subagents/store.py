@@ -110,6 +110,7 @@ class AgentRecord:
             "agent_id": self.agent_id,
             "name": self.name,
             "runtime": self.runtime,
+            "config_id": self.options.get("config_id"),
             "conversation_id": self.conversation_id,
             "session": self.scope.umo,
             "owner_conversation_id": self.scope.conversation_id,

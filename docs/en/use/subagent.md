@@ -6,6 +6,8 @@ Subagents let the built-in AI delegate tasks to background agents with independe
 
 Open **Config → AI → Capabilities → Subagents** in the target profile and enable the capability. You can use generic subagents immediately. The default concurrency limit is 3, and the default timeout is 600 seconds, including queue time.
 
+**Allow Generic Subagents** is enabled by default. When disabled, the main agent can delegate only to specialized agents selected under **Specialized Agent Configurations** that are enabled and use an available runtime. If exactly one specialized agent is selected and available, omitting `config_id` selects it automatically; if multiple specialized agents are selected and at least one is available, omitting `config_id` fails and lists the available names and IDs; if none are available no task is created. Existing generic subagent sessions remain available for reading results and cancellation, but reject `send_message` follow-ups.
+
 ![Subagent capability settings](images/subagent-settings-en.png)
 
 ## Configure a specialized agent

@@ -266,6 +266,14 @@ class SubAgentService:
             content = parse_input_content(messages)
             messages = [item.model_dump(exclude_none=True) for item in content]
             agent = self.store.get(agent_id, caller.scope)
+            if (
+                not caller.limits.get("allow_generic", True)
+                and agent.options.get("config_id") is None
+            ):
+                raise ValueError(
+                    "Generic workers are disabled for this profile; only "
+                    "specialized agent sessions accept further input"
+                )
             runtime = self.runtimes.get(agent.runtime)
             if runtime is None:
                 raise ValueError(f"Agent runtime unavailable: {agent.runtime}")

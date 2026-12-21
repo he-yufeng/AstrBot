@@ -6,7 +6,6 @@ import json
 from html import escape
 from typing import TYPE_CHECKING
 
-from astrbot import logger
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.astr_agent_runtime.subagents.caller import AgentCaller
 from astrbot.core.astr_agent_runtime.subagents.context import SubAgentContext
@@ -105,31 +104,73 @@ async def apply_subagents(
         if tool.active:
             req.func_tool.add_tool(tool)
 
-    if req.func_tool.get_tool("spawn_agent") is not None:
-        configurations = []
-        for config_id in config.get("config_ids", []):
-            agent_config = await runtime.agent_configs.get(config_id)
-            if not agent_config.enabled:
-                continue
-            if agent_config.runtime not in runtime.subagents.runtimes:
-                logger.warning(
-                    f"Skipping subagent configuration {agent_config.config_id}: "
-                    f"runtime {agent_config.runtime!r} is unavailable"
-                )
-                continue
-            configurations.append(
-                {
-                    "config_id": agent_config.config_id,
-                    "name": agent_config.name,
-                    "description": agent_config.description,
-                    "runtime": agent_config.runtime,
-                }
+    spawn_tool = req.func_tool.get_tool("spawn_agent")
+    if spawn_tool is not None:
+        available = await runtime.available_subagent_configs(config)
+        configurations = [
+            {
+                "config_id": agent_config.config_id,
+                "name": agent_config.name,
+                "description": agent_config.description,
+                "runtime": agent_config.runtime,
+            }
+            for agent_config in available
+        ]
+        allow_generic = config.get("allow_generic", True)
+        if allow_generic:
+            choice = (
+                "Choose a config_id from the catalog, or omit config_id for a "
+                "generic native worker."
+            )
+        elif not configurations:
+            choice = (
+                "Generic workers are disabled by this profile and no specialized "
+                "agent is available. Do not call spawn_agent; tell the user that "
+                "no agent is available for delegation."
+            )
+            spawn_tool.description = (
+                "Delegation is unavailable because generic workers are disabled "
+                "and no specialized agent is available."
+            )
+        elif len(set(config.get("config_ids", []))) == 1:
+            choice = (
+                "Generic workers are disabled by this profile. Choose a config_id "
+                "from the catalog; if config_id is omitted, the only configured "
+                "specialized agent is selected."
+            )
+            spawn_tool.description = (
+                "Open the configured specialized agent session and return agent_id "
+                "while the task runs asynchronously. Provide a self-contained task "
+                "and explicit attachments in messages. Omit config_id to use the "
+                "only configured specialized agent. Use wait_agent for results, "
+                "send_message for follow-ups, and cancel_agent to stop work."
+            )
+            spawn_tool.parameters["properties"]["config_id"]["description"] = (
+                "Optional reusable agent spec ID from the system catalog; "
+                "defaults to the only configured specialized agent."
+            )
+        else:
+            choice = (
+                "Generic workers are disabled by this profile. Choose a config_id "
+                "from the catalog; config_id is required when more than one "
+                "specialized agent is configured."
+            )
+            spawn_tool.description = (
+                "Open a configured specialized agent session and return agent_id "
+                "while the task runs asynchronously. Provide a self-contained task "
+                "and explicit attachments in messages. Pass config_id from the "
+                "system catalog. Use wait_agent for results, send_message for "
+                "follow-ups, and cancel_agent to stop work."
+            )
+            spawn_tool.parameters["properties"]["config_id"]["description"] = (
+                "Required reusable agent spec ID from the system catalog when "
+                "generic workers are disabled."
             )
         req.system_prompt += (
             "\n<subagent_instructions>\n"
             "Delegate self-contained tasks with spawn_agent. Workers do not inherit "
-            "your chat history. Choose a config_id from the catalog, or omit config_id "
-            "for a generic native worker. Each agent configuration selects its own runtime and configuration.\n"
+            f"your chat history. {choice} Each agent configuration selects its own "
+            "runtime and configuration.\n"
             f"<agent_configs>\n{escape(json.dumps(configurations, ensure_ascii=False), quote=False)}\n"
             "</agent_configs>\n</subagent_instructions>\n"
         )
