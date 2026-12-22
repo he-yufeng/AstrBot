@@ -109,7 +109,7 @@ Supported `type` values:
 | `file` | `attachment_id` | - | Generic file segment |
 | `video` | `attachment_id` | - | Video attachment segment |
 
-* The `reply` segment is currently only supported for `/api/v1/chat`, not for `POST /api/v1/im/messages`.
+* On `POST /api/v1/im/messages`, a `reply` part is forwarded as a `Reply` component; whether it renders as a quote depends on the target platform adapter.
 
 Notes:
 
@@ -148,6 +148,34 @@ Notes:
   ]
 }
 ```
+
+`POST /api/v1/im/messages` also accepts standard AstrBot message components beyond the WebChat part types above. A component part takes the component `type` (case-insensitive) and either flat fields or a nested `data` object:
+
+```json
+{
+  "umo": "aiocqhttp:GroupMessage:123456",
+  "message": [
+    { "type": "at", "qq": "12345" },
+    { "type": "plain", "text": " Build finished" },
+    {
+      "type": "node",
+      "name": "bot",
+      "uin": "10001",
+      "content": [
+        { "type": "plain", "text": "build log" },
+        { "type": "image", "data": { "file": "base64://..." } }
+      ]
+    }
+  ]
+}
+```
+
+Supported standard component types: `at` (`qq`), `at_all`, `face` (`id`), `poke` (`id`, `type`), `node` (`content`, `name`, `uin`; `user_id` and `nickname` are also accepted), `nodes` (`nodes`), `json` (`data`), `actionrow` (`buttons`), `button` (`id`, `label`, `action`, `style`), `share` (`url`, `title`), `location` (`lat`, `lon`), `music` (`id`, `url`, `audio`), `contact`, `rps`, `dice`, `shake`, and `forward` (`id`).
+
+- `node.content`, `node.chain`, and `nodes.nodes` accept nested component parts.
+- Standard `image`, `record`, and `video` components accept `http(s)`, `base64://`, or `data:` media sources. Standard `file` components accept an `http(s)` URL. Local filesystem paths are rejected; upload the file with `POST /api/v1/file` and use `attachment_id` instead.
+- Unknown types and inbound-only components (`buttoninteraction`, `uiinteraction`, `interactiveview`, `unknown`) return an error before anything is sent.
+- Whether a platform renders a given component depends on its adapter, the same as messages produced by plugins or the built-in agent.
 
 ## Example
 

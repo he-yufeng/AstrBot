@@ -109,7 +109,7 @@ X-API-Key: abk_xxx
 | `file` | `attachment_id` | - | 通用文件段 |
 | `video` | `attachment_id` | - | 视频附件段 |
 
-* reply 消息段目前仅适配 `/api/v1/chat`，不适用于 `POST /api/v1/im/messages`。
+* 在 `POST /api/v1/im/messages` 中，`reply` 消息段会作为 `Reply` 组件转发，是否渲染为引用取决于目标平台适配器。
 
 
 说明：
@@ -149,6 +149,34 @@ X-API-Key: abk_xxx
   ]
 }
 ```
+
+`POST /api/v1/im/messages` 除上述 WebChat 消息段外，还支持标准的 AstrBot 消息组件。组件段使用组件 `type`（不区分大小写），字段可以平铺，也可以放在 `data` 对象中：
+
+```json
+{
+  "umo": "aiocqhttp:GroupMessage:123456",
+  "message": [
+    { "type": "at", "qq": "12345" },
+    { "type": "plain", "text": " 构建完成" },
+    {
+      "type": "node",
+      "name": "bot",
+      "uin": "10001",
+      "content": [
+        { "type": "plain", "text": "构建日志" },
+        { "type": "image", "data": { "file": "base64://..." } }
+      ]
+    }
+  ]
+}
+```
+
+支持的标准组件类型：`at`（`qq`）、`at_all`、`face`（`id`）、`poke`（`id`、`type`）、`node`（`content`、`name`、`uin`，也接受 `user_id`、`nickname`）、`nodes`（`nodes`）、`json`（`data`）、`actionrow`（`buttons`）、`button`（`id`、`label`、`action`、`style`）、`share`（`url`、`title`）、`location`（`lat`、`lon`）、`music`（`id`、`url`、`audio`）、`contact`、`rps`、`dice`、`shake`、`forward`（`id`）。
+
+- `node.content`、`node.chain` 和 `nodes.nodes` 支持嵌套组件段。
+- 标准 `image`、`record`、`video` 组件接受 `http(s)`、`base64://` 或 `data:` 媒体来源；标准 `file` 组件接受 `http(s)` URL。本地文件路径会被拒绝，请先通过 `POST /api/v1/file` 上传后使用 `attachment_id`。
+- 未知类型和仅用于入站事件的组件（`buttoninteraction`、`uiinteraction`、`interactiveview`、`unknown`）会在发送前返回错误。
+- 具体平台是否渲染某个组件取决于对应适配器，与插件或内置 Agent 生成的消息一致。
 
 ## 示例
 

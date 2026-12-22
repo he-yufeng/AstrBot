@@ -4631,6 +4631,55 @@ async def test_v1_im_routes_use_im_scope_and_running_platform(
 
 
 @pytest.mark.asyncio
+async def test_v1_im_routes_send_standard_message_components(
+    asgi_client: httpx.AsyncClient,
+    fake_core_lifecycle,
+    fake_db: FakeDb,
+):
+    from astrbot.core.message.components import At, Node, Plain
+
+    raw_key = "abk_fastapi_v1_im_components"
+    fake_db.add_api_key(raw_key, scopes=["im"])
+    response = await asgi_client.post(
+        "/api/v1/im/messages",
+        json={
+            "umo": "webchat-main:FriendMessage:component-session",
+            "message": [
+                {"type": "plain", "text": "start"},
+                {"type": "at", "qq": "12345"},
+                {
+                    "type": "node",
+                    "name": "bot",
+                    "uin": "10001",
+                    "content": [{"type": "text", "data": {"text": "inner"}}],
+                },
+            ],
+        },
+        headers={"X-API-Key": raw_key},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    sent_messages = fake_core_lifecycle.platform_manager.fake_platform.sent_messages
+    session, message_chain = sent_messages[-1]
+    assert str(session) == "webchat-main:FriendMessage:component-session"
+    assert [type(c) for c in message_chain.chain] == [Plain, At, Node]
+    assert message_chain.chain[2].content[0].text == "inner"
+
+    invalid_response = await asgi_client.post(
+        "/api/v1/im/messages",
+        json={
+            "umo": "webchat-main:FriendMessage:component-session",
+            "message": [{"type": "unknown_component"}],
+        },
+        headers={"X-API-Key": raw_key},
+    )
+    invalid_body = invalid_response.json()
+    assert invalid_body["status"] == "error"
+    assert "unsupported message part type" in invalid_body["message"]
+
+
+@pytest.mark.asyncio
 async def test_v1_platform_webhook_is_public_route(
     asgi_client: httpx.AsyncClient,
 ):

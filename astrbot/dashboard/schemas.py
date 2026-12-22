@@ -256,9 +256,46 @@ class OpenApiChatRequest(OpenModel):
 
 
 class ImMessageRequest(OpenModel):
-    umo: str | None = None
-    message: Any = None
-    type: str | None = None
+    umo: str | None = Field(
+        default=None,
+        description=(
+            "Unified message origin of a running bot session, for example "
+            "'telegram:FriendMessage:12345'."
+        ),
+    )
+    message: Any = Field(
+        default=None,
+        description=(
+            "A text string, or a list of message parts. Legacy WebChat parts "
+            "('plain', 'image', 'record', 'video', 'file', 'reply', "
+            "'button_interaction') keep their existing shape; media parts use "
+            "'attachment_id'. Standard components accept flat fields or a 'data' "
+            "object: 'at', 'at_all', 'face', 'poke', 'node', 'nodes', 'json', "
+            "'actionrow', 'button', 'location', 'share', 'music', 'contact', "
+            "'rps', 'dice', 'shake', and 'forward'. Image, Record, Video, and "
+            "File components accept http(s), base64://, or data: sources and "
+            "reject local paths. Unknown or inbound-only types return an error."
+        ),
+        json_schema_extra={
+            "examples": [
+                "hello",
+                [
+                    {"type": "plain", "text": "Build finished"},
+                    {"type": "at", "qq": "12345"},
+                    {
+                        "type": "node",
+                        "name": "bot",
+                        "uin": "10001",
+                        "content": [{"type": "plain", "text": "build log"}],
+                    },
+                ],
+            ]
+        },
+    )
+    type: str | None = Field(
+        default=None,
+        description="Optional legacy message type field; not used for part parsing.",
+    )
 
 
 class KnowledgeBaseRequest(OpenModel):

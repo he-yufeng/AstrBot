@@ -9,9 +9,24 @@ from uuid import uuid4
 from astrbot.core import logger
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot.core.db import BaseDatabase
+from astrbot.core.message.components import (
+    AtAll,
+    BaseMessageComponent,
+    Button,
+    ComponentTypes,
+    File,
+    Image,
+    Plain,
+    Record,
+    Reply,
+    Video,
+)
+from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSesion
 from astrbot.core.platform.sources.webchat.message_parts_helper import (
     build_message_chain_from_payload,
+    build_webchat_message_parts,
+    parse_webchat_message_parts,
     strip_message_parts_path_fields,
     webchat_message_parts_have_content,
 )
@@ -46,6 +61,223 @@ class OpenApiWebSocketChatBridge:
     extract_web_search_refs: Callable[[str, list], dict]
     insert_user_message: Callable[[str, str, list], Awaitable[None]]
     save_bot_message: Callable[..., Awaitable[Any]]
+
+
+_IM_MEDIA_PART_TYPES = {"image", "record", "video", "file"}
+_IM_UNSUPPORTED_PART_TYPES = {
+    "buttoninteraction",
+    "uiinteraction",
+    "interactiveview",
+    "unknown",
+}
+_IM_MAX_COMPONENT_DEPTH = 8
+
+
+def _im_is_legacy_webchat_part(part: dict) -> bool:
+    part_type = str(part.get("type", "")).strip()
+    if part_type != part_type.lower() or isinstance(part.get("data"), dict):
+        return False
+    if part_type == "plain":
+        return True
+    if part_type == "reply":
+        return "message_id" in part
+    if part_type == "button_interaction":
+        return True
+    if part_type in _IM_MEDIA_PART_TYPES:
+        return "attachment_id" in part or not ("file" in part or "url" in part)
+    return False
+
+
+def _im_is_allowed_media_source(value: str) -> bool:
+    return value.lower().startswith(("http://", "https://", "base64://", "data:"))
+
+
+def _im_component_has_content(component: BaseMessageComponent) -> bool:
+    if isinstance(component, Plain):
+        return bool(component.text)
+    return not isinstance(component, Reply)
+
+
+def _parse_im_component_part(part: dict, depth: int = 0) -> BaseMessageComponent:
+    """Build a standard message component from an Open API message part.
+
+    Args:
+        part: Message part object with a component type and either flat fields
+            or a nested ``data`` object.
+        depth: Current recursive nesting depth.
+
+    Returns:
+        The validated message component.
+
+    Raises:
+        ValueError: If the component type, fields, or media source is invalid.
+    """
+    if depth > _IM_MAX_COMPONENT_DEPTH:
+        raise ValueError("message component nesting is too deep")
+
+    raw_type = str(part.get("type", "")).strip()
+    compact = raw_type.lower()
+    if compact in _IM_UNSUPPORTED_PART_TYPES:
+        raise ValueError(f"unsupported message part type: {raw_type}")
+    cls = AtAll if compact == "at_all" else ComponentTypes.get(compact)
+    if cls is None:
+        raise ValueError(f"unsupported message part type: {raw_type}")
+
+    raw_data = part.get("data")
+    if compact != "json" and raw_data is not None and not isinstance(raw_data, dict):
+        raise ValueError(f"{compact} part 'data' must be an object")
+    if compact != "json" and isinstance(raw_data, dict):
+        values = dict(raw_data)
+    else:
+        values = {key: value for key, value in part.items() if key != "type"}
+        if compact != "json":
+            values.pop("data", None)
+
+    if compact == "at_all":
+        qq = values.pop("qq", None)
+        if qq not in (None, "all"):
+            raise ValueError("at_all part only accepts qq='all'")
+    if compact == "poke" and "_type" in values and "type" not in values:
+        values["type"] = values.pop("_type")
+    if compact == "node":
+        if "user_id" in values and "uin" not in values:
+            values["uin"] = values.pop("user_id")
+        if "nickname" in values and "name" not in values:
+            values["name"] = values.pop("nickname")
+    if compact == "nodes" and "messages" in values and "nodes" not in values:
+        values["nodes"] = values.pop("messages")
+
+    for key in ("content", "chain", "nodes"):
+        if key not in values:
+            continue
+        items = values[key]
+        if not isinstance(items, list):
+            raise ValueError(f"{compact} part '{key}' must be a list")
+        nested = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError(f"{compact} part '{key}' items must be objects")
+            nested.append(_parse_im_component_part(item, depth + 1))
+        values[key] = nested
+
+    if "buttons" in values:
+        items = values["buttons"]
+        if not isinstance(items, list):
+            raise ValueError(f"{compact} part 'buttons' must be a list")
+        buttons = []
+        for item in items:
+            if isinstance(item, dict) and ("type" in item or "data" in item):
+                parsed = _parse_im_component_part(item, depth + 1)
+                if not isinstance(parsed, Button):
+                    raise ValueError(f"{compact} part 'buttons' items must be buttons")
+                buttons.append(parsed)
+            else:
+                buttons.append(item)
+        values["buttons"] = buttons
+
+    if cls is File:
+        file_value = values.pop("file_", None)
+        if file_value is None:
+            file_value = values.pop("file", None)
+        if file_value is not None:
+            if not isinstance(file_value, str) or not file_value.strip():
+                raise ValueError("file part 'file' must be a non-empty string")
+            file_value = file_value.strip()
+            if file_value.lower().startswith(("http://", "https://")):
+                values.setdefault("url", file_value)
+            else:
+                raise ValueError(
+                    "file part 'file' must be an http(s) URL; upload attachments "
+                    "and use attachment_id instead"
+                )
+        url_value = values.get("url")
+        if url_value is not None:
+            if not isinstance(url_value, str) or not url_value.strip():
+                raise ValueError("file part 'url' must be a non-empty string")
+            url_value = url_value.strip()
+            if not url_value.lower().startswith(("http://", "https://")):
+                raise ValueError("file part 'url' must be an http(s) URL")
+            values["url"] = url_value
+        if not values.get("url"):
+            raise ValueError("file part requires a file or url")
+    elif cls in (Image, Record, Video):
+        has_source = False
+        for key in ("file", "url"):
+            value = values.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{compact} part '{key}' must be a non-empty string")
+            value = value.strip()
+            if not _im_is_allowed_media_source(value):
+                raise ValueError(
+                    f"{compact} part '{key}' must be an http(s) URL or base64/data "
+                    "URI; upload attachments and use attachment_id instead"
+                )
+            values[key] = value
+            has_source = True
+        if not has_source:
+            raise ValueError(f"{compact} part requires file or url")
+        if "file" not in values:
+            values["file"] = ""
+
+    try:
+        return cls(**values)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid {compact} part: {exc}") from exc
+
+
+async def build_im_message_chain_from_payload(
+    message_payload: str | list,
+    *,
+    get_attachment_by_id: Callable[[str], Awaitable[Any]],
+) -> MessageChain:
+    """Build a message chain from an Open API IM message payload.
+
+    Args:
+        message_payload: Plain text or a list of message parts.
+        get_attachment_by_id: Attachment lookup used by legacy WebChat media parts.
+
+    Returns:
+        The parsed message chain.
+
+    Raises:
+        ValueError: If the payload or any message part is invalid.
+    """
+    if isinstance(message_payload, str):
+        return await build_message_chain_from_payload(
+            message_payload,
+            get_attachment_by_id=get_attachment_by_id,
+            strict=True,
+        )
+    if not isinstance(message_payload, list):
+        raise ValueError("message must be a string or list")
+
+    components: list[BaseMessageComponent] = []
+    has_content = False
+    for part in message_payload:
+        if not isinstance(part, dict):
+            raise ValueError("message part must be an object")
+        if _im_is_legacy_webchat_part(part):
+            normalized = await build_webchat_message_parts(
+                [part],
+                get_attachment_by_id=get_attachment_by_id,
+                strict=True,
+            )
+            part_components, _, part_has_content = await parse_webchat_message_parts(
+                normalized,
+                strict=True,
+            )
+            components.extend(part_components)
+            has_content = has_content or part_has_content
+            continue
+        component = _parse_im_component_part(part)
+        components.append(component)
+        has_content = has_content or _im_component_has_content(component)
+
+    if not components or not has_content:
+        raise ValueError("Message content is empty (reply only is not allowed)")
+    return MessageChain(chain=components)
 
 
 class OpenApiService:
@@ -674,10 +906,9 @@ class OpenApiService:
         return {"configs": self.get_chat_config_list()}
 
     async def build_message_chain_from_payload(self, message_payload: str | list):
-        return await build_message_chain_from_payload(
+        return await build_im_message_chain_from_payload(
             message_payload,
             get_attachment_by_id=self.db.get_attachment_by_id,
-            strict=True,
         )
 
     async def send_message(self, post_data: object) -> None:
