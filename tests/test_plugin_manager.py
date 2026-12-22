@@ -2,6 +2,7 @@ import asyncio
 import errno
 import functools
 import json
+import logging
 import os
 import shutil
 import sys
@@ -3921,3 +3922,112 @@ async def test_import_plugin_uses_install_import_guard_without_deadlocking_on_in
 
     assert module is sentinel_module
     assert events == ["import-1", "install", "import-2"]
+
+
+def _patch_stat_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    errors: dict[str, OSError],
+) -> None:
+    real_stat = os.stat
+
+    def fake_stat(path, *args, **kwargs):
+        error = errors.get(os.fspath(path))
+        if error is not None:
+            raise error
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(star_manager_module.os, "stat", fake_stat)
+
+
+@pytest.mark.asyncio
+async def test_load_reports_unreadable_plugins_and_keeps_discovery_isolated(
+    plugin_manager_pm: PluginManager,
+    mock_context,
+    resource_preferences,
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    manager = plugin_manager_pm
+    store = Path(manager.plugin_store_path)
+    for folder in ("healthy", "named", "blocked", "blocked_dir", "io_error"):
+        directory = store / folder
+        directory.mkdir()
+        (directory / "metadata.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "name": folder,
+                    "author": "Local",
+                    "version": "1.0.0",
+                    "desc": "Discovery fixture",
+                    "repo": TEST_PLUGIN_REPO,
+                }
+            ),
+            encoding="utf-8",
+        )
+        entry = folder if folder == "named" else "main"
+        (directory / f"{entry}.py").write_text(
+            "from astrbot.api.star import Star\n\nclass Main(Star):\n    pass\n",
+            encoding="utf-8",
+        )
+    (store / "missing").mkdir()
+    (store / ".plugin-install-staged").mkdir()
+    (store / ".plugin-install-staged" / "main.py").write_text("", encoding="utf-8")
+    (store / "plain_file.txt").write_text("", encoding="utf-8")
+    blocked_entry = store / "blocked" / "main.py"
+    blocked_metadata = store / "blocked" / "metadata.yaml"
+    io_entry = store / "io_error" / "main.py"
+    _patch_stat_errors(
+        monkeypatch,
+        {
+            str(store / "blocked_dir"): PermissionError(
+                13, "Permission denied", str(store / "blocked_dir")
+            ),
+            str(blocked_entry): PermissionError(
+                13, "Permission denied", str(blocked_entry)
+            ),
+            str(blocked_metadata): PermissionError(
+                13, "Permission denied", str(blocked_metadata)
+            ),
+            str(io_entry): OSError(5, "Input/output error", str(io_entry)),
+        },
+    )
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(manager, "reserved_plugin_path", str(tmp_path / "reserved"))
+    monkeypatch.setattr(manager, "context", mock_context)
+    monkeypatch.setattr(star_manager_module, "sync_command_configs", AsyncMock())
+    for package_name, directory in (("data", store.parent), ("data.plugins", store)):
+        package = ModuleType(package_name)
+        package.__path__ = [str(directory)]
+        monkeypatch.setitem(sys.modules, package_name, package)
+
+    _clear_star_runtime_state()
+    try:
+        loaded, error = await manager.load()
+        assert loaded is False
+        assert set(manager.failed_plugin_dict) == {"blocked", "blocked_dir", "io_error"}
+        assert manager.failed_plugin_dict["blocked"]["name"] == "blocked"
+        assert "PermissionError" in manager.failed_plugin_dict["blocked"]["error"]
+        assert "stat main.py" in manager.failed_plugin_dict["blocked"]["error"]
+        assert "blocked" in manager.failed_plugin_dict["blocked"]["error"]
+        assert "PermissionError" in manager.failed_plugin_dict["blocked_dir"]["error"]
+        assert "stat plugin directory" in manager.failed_plugin_dict["blocked_dir"]["error"]
+        assert manager.failed_plugin_dict["blocked_dir"]["name"] == "blocked_dir"
+        assert "OSError" in manager.failed_plugin_dict["io_error"]["error"]
+        assert "stat main.py" in manager.failed_plugin_dict["io_error"]["error"]
+        for name in ("blocked", "blocked_dir", "io_error"):
+            assert name in manager.failed_plugin_info
+            assert name in (error or "")
+            assert mock_context.get_registered_star(name) is None
+        assert mock_context.get_registered_star("healthy") is not None
+        assert mock_context.get_registered_star("named") is not None
+        assert "Plugin missing has neither main.py nor missing.py; skipping it." in caplog.text
+        assert "Plugin blocked has neither" not in caplog.text
+        assert "PermissionError" in caplog.text
+        assert "stat plugin directory" in caplog.text
+        assert "stat main.py" in caplog.text
+        assert "OSError" in caplog.text
+    finally:
+        manager._purge_modules(root_dir_name="healthy")
+        manager._purge_modules(root_dir_name="named")
+        _clear_star_runtime_state()

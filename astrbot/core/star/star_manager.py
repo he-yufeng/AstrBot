@@ -9,6 +9,7 @@ import keyword
 import logging
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import traceback
@@ -86,6 +87,20 @@ class PluginDependencyError(ValueError):
     """Raised when a declared plugin dependency cannot be satisfied."""
 
 
+class PluginDiscoveryError(Exception):
+    """Raised when a plugin entry cannot be inspected due to a filesystem error."""
+
+    def __init__(self, plugin_dir: str, stage: str, error: OSError) -> None:
+        message = (
+            f"Cannot inspect plugin entry in {plugin_dir} (stage: {stage}): "
+            f"{type(error).__name__}: {error!s}"
+        )
+        super().__init__(message)
+        self.plugin_dir = plugin_dir
+        self.stage = stage
+        self.error = error
+
+
 @dataclass(slots=True)
 class _PluginLoadCandidate:
     module_name: str
@@ -95,6 +110,7 @@ class _PluginLoadCandidate:
     reserved: bool
     manifest: StarMetadata | None = None
     error: Exception | None = None
+    discovery_error: PluginDiscoveryError | None = None
 
 
 class PluginDependencyInstallError(Exception):
@@ -319,31 +335,58 @@ class PluginManager:
         modules = []
 
         dirs = os.listdir(path)
+
+        def discovery_error(d: str, plugin_dir: str, stage: str, exc: OSError):
+            plugin_error = PluginDiscoveryError(plugin_dir, stage, exc)
+            logger.warning(str(plugin_error))
+            modules.append(
+                {
+                    "pname": d,
+                    "module": "",
+                    "module_path": plugin_dir,
+                    "discovery_error": plugin_error,
+                },
+            )
+
         # 遍历文件夹，找到 main.py 或者和文件夹同名的文件
         for d in dirs:
             # Staged installs and rollback backups are not discoverable plugins.
             if d.startswith((".plugin-install-", ".plugin-upload-", ".plugin-backup-")):
                 continue
-            if os.path.isdir(os.path.join(path, d)):
-                if os.path.exists(os.path.join(path, d, "main.py")):
-                    module_str = "main"
-                elif os.path.exists(os.path.join(path, d, d + ".py")):
-                    module_str = d
-                else:
-                    logger.info(
-                        f"Plugin {d} has neither main.py nor {d}.py; skipping it."
-                    )
+            plugin_dir = os.path.join(path, d)
+            try:
+                dir_stat = os.stat(plugin_dir)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                discovery_error(d, plugin_dir, "stat plugin directory", exc)
+                continue
+            if not stat.S_ISDIR(dir_stat.st_mode):
+                continue
+            module_str = None
+            for entry in ("main.py", f"{d}.py"):
+                entry_path = os.path.join(plugin_dir, entry)
+                try:
+                    os.stat(entry_path)
+                except FileNotFoundError:
                     continue
-                if os.path.exists(os.path.join(path, d, "main.py")) or os.path.exists(
-                    os.path.join(path, d, d + ".py"),
-                ):
-                    modules.append(
-                        {
-                            "pname": d,
-                            "module": module_str,
-                            "module_path": os.path.join(path, d, module_str),
-                        },
-                    )
+                except OSError as exc:
+                    discovery_error(d, plugin_dir, f"stat {entry}", exc)
+                    break
+                module_str = "main" if entry == "main.py" else d
+                break
+            else:
+                logger.info(f"Plugin {d} has neither main.py nor {d}.py; skipping it.")
+                continue
+            if module_str is None:
+                continue
+            modules.append(
+                {
+                    "pname": d,
+                    "module": module_str,
+                    "module_path": os.path.join(plugin_dir, module_str),
+                },
+            )
         return modules
 
     def _get_plugin_modules(self) -> list[dict]:
@@ -383,7 +426,7 @@ class PluginManager:
             entry = module["module"]
             reserved = module.get("reserved", False)
             namespace = "astrbot.builtin_stars" if reserved else "data.plugins"
-            path = f"{namespace}.{name}.{entry}"
+            path = f"{namespace}.{name}.{entry}" if entry else f"{namespace}.{name}"
             if (module_path and module_path != path) or (dir_name and dir_name != name):
                 continue
             directory = (
@@ -393,6 +436,11 @@ class PluginManager:
             candidate = _PluginLoadCandidate(entry, path, name, directory, reserved)
             candidates[path] = candidate
             order.add(path)
+            discovery_error = module.get("discovery_error")
+            if discovery_error is not None:
+                candidate.discovery_error = discovery_error
+                candidate.error = discovery_error
+                continue
             try:
                 candidate.manifest = self._load_plugin_metadata(
                     plugin_path=str(directory)
@@ -1557,6 +1605,8 @@ class PluginManager:
                 copy(previous) if deferred and path not in inactivated_plugins else None
             )
             try:
+                if candidate.discovery_error is not None:
+                    raise candidate.discovery_error
                 if isinstance(candidate.error, PluginDependencyError):
                     raise candidate.error
                 if metadata_yaml and path not in inactivated_plugins:
