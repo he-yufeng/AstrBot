@@ -338,9 +338,173 @@ export type HTTPValidationError = {
     detail?: Array<ValidationError>;
 };
 
+/**
+ * A message part for POST /api/v1/im/messages. Legacy WebChat parts (plain, image, record, video, file, reply, button_interaction) keep their flat shape; legacy media uses attachment_id. Standard components (at, at_all, face, poke, node, nodes, json, actionrow, button, share, location, music, contact, rps, dice, shake, forward) accept flat fields or a nested data object. Standard image, record, and video parts accept http(s), base64://, or data: media sources; standard file parts accept an http(s) URL. Local filesystem paths are rejected. Unknown and inbound-only part types return an error.
+ */
+export type ImMessagePart = {
+    /**
+     * Part type. Legacy values: plain (alias text), image, record (alias audio), video, file, reply, button_interaction. Standard component values: at, at_all, face, poke, node, nodes, json, actionrow, button, share, location, music, contact, rps, dice, shake, forward.
+     */
+    type: 'text' | 'plain' | 'image' | 'audio' | 'record' | 'video' | 'file' | 'reply' | 'button_interaction' | 'at' | 'at_all' | 'face' | 'poke' | 'node' | 'nodes' | 'json' | 'actionrow' | 'button' | 'share' | 'location' | 'music' | 'contact' | 'rps' | 'dice' | 'shake' | 'forward';
+    /**
+     * Text for plain/text parts.
+     */
+    text?: string;
+    /**
+     * Uploaded attachment ID for legacy image, record, video, and file parts.
+     */
+    attachment_id?: string;
+    /**
+     * Optional display filename for legacy media parts.
+     */
+    filename?: string;
+    /**
+     * Retained stored filename for legacy media parts.
+     */
+    stored_filename?: string;
+    /**
+     * Retained MIME type for legacy media parts.
+     */
+    mime_type?: string;
+    /**
+     * Quoted message ID for reply parts.
+     */
+    message_id?: string;
+    /**
+     * Quoted message text preview for reply parts.
+     */
+    selected_text?: string;
+    /**
+     * Callback payload for button_interaction parts.
+     */
+    callback_data?: string;
+    /**
+     * Source message ID for button_interaction parts.
+     */
+    source_message_id?: string;
+    /**
+     * Component fields for standard parts, or JSON card data for json parts.
+     */
+    data?: ({
+    [key: string]: unknown;
+} | string);
+    /**
+     * Target user ID for at and poke parts.
+     */
+    qq?: (string | number);
+    /**
+     * Optional display name for at and node parts.
+     */
+    name?: string;
+    /**
+     * Alias of name for node parts.
+     */
+    nickname?: string;
+    /**
+     * Alias of uin for node parts.
+     */
+    user_id?: (string | number);
+    /**
+     * Sender user ID for node parts.
+     */
+    uin?: (string | number);
+    /**
+     * Component ID for face, poke, forward, button, and related parts.
+     */
+    id?: (string | number);
+    /**
+     * Poke type for poke parts; defaults to 126.
+     */
+    poke_type?: (string | number);
+    /**
+     * Legacy component subtype field for poke, music, and contact parts.
+     */
+    _type?: string;
+    /**
+     * Latitude for location parts.
+     */
+    lat?: number;
+    /**
+     * Longitude for location parts.
+     */
+    lon?: number;
+    /**
+     * Title for share, location, and music parts.
+     */
+    title?: string;
+    /**
+     * Link target for share parts or media link for standard media parts.
+     */
+    url?: string;
+    /**
+     * Audio URL for music parts.
+     */
+    audio?: string;
+    /**
+     * Image URL for share and music parts.
+     */
+    image?: string;
+    /**
+     * Nested message parts for node parts, or text content for other components.
+     */
+    content?: (string | Array<ImMessagePart>);
+    /**
+     * Nested message parts for reply parts.
+     */
+    chain?: Array<ImMessagePart>;
+    /**
+     * Forwarded nodes for nodes parts.
+     */
+    nodes?: Array<ImMessagePart>;
+    /**
+     * Alias of nodes for nodes parts.
+     */
+    messages?: Array<ImMessagePart>;
+    /**
+     * Button label for button parts and actionrow buttons.
+     */
+    label?: string;
+    /**
+     * Button style for button parts and actionrow buttons.
+     */
+    style?: string;
+    /**
+     * Button action for button parts and actionrow buttons.
+     */
+    action?: {
+        [key: string]: unknown;
+    };
+    /**
+     * Buttons for actionrow parts.
+     */
+    buttons?: Array<{
+        id: string;
+        label: string;
+        style?: string;
+        action: {
+            [key: string]: unknown;
+        };
+        [key: string]: unknown | string;
+    }>;
+    /**
+     * Fallback text for actionrow parts.
+     */
+    fallback_text?: string;
+    /**
+     * Button interaction timeout in seconds for actionrow parts.
+     */
+    action_timeout?: number;
+    [key: string]: unknown | string | number | ImMessagePart;
+};
+
+/**
+ * Part type. Legacy values: plain (alias text), image, record (alias audio), video, file, reply, button_interaction. Standard component values: at, at_all, face, poke, node, nodes, json, actionrow, button, share, location, music, contact, rps, dice, shake, forward.
+ */
+export type type = 'text' | 'plain' | 'image' | 'audio' | 'record' | 'video' | 'file' | 'reply' | 'button_interaction' | 'at' | 'at_all' | 'face' | 'poke' | 'node' | 'nodes' | 'json' | 'actionrow' | 'button' | 'share' | 'location' | 'music' | 'contact' | 'rps' | 'dice' | 'shake' | 'forward';
+
 export type ImMessageRequest = {
     umo: string;
-    message: (string | Array<MessagePart>);
+    message: (string | Array<ImMessagePart>);
 };
 
 export type InstalledPlugin = {
@@ -450,7 +614,7 @@ export type MessagePart = {
     [key: string]: unknown | string;
 };
 
-export type type = 'text' | 'plain' | 'image' | 'file' | 'audio' | 'record' | 'video' | 'reply';
+export type type2 = 'text' | 'plain' | 'image' | 'file' | 'audio' | 'record' | 'video' | 'reply';
 
 export type ModelScopeSyncRequest = {
     access_token?: string;
