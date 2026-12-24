@@ -144,7 +144,7 @@ class MarkdownChunker(BaseChunker):
                 else chunk_overlap
             )
 
-            sub_chunks = await self._fallback_chunker.chunk(
+            sub_chunks = await self._split_oversized_section(
                 section_text,
                 chunk_size=effective_chunk_size,
                 chunk_overlap=effective_overlap,
@@ -153,6 +153,260 @@ class MarkdownChunker(BaseChunker):
                 raw_chunks.append((sub_chunk, True, heading_path, i > 0))
 
         return raw_chunks
+
+    async def _split_oversized_section(
+        self, section_text: str, chunk_size: int, chunk_overlap: int
+    ) -> list[str]:
+        """Split an oversized section while keeping Markdown tables intact.
+
+        Args:
+            section_text: Section text including its heading line.
+            chunk_size: Maximum size for each sub-chunk.
+            chunk_overlap: Overlap used when splitting plain text.
+
+        Returns:
+            list[str]: Sub-chunks in document order without heading context.
+        """
+        blocks = self._split_table_blocks(section_text)
+        if blocks is None:
+            return await self._fallback_chunker.chunk(
+                section_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+            )
+
+        chunks: list[str] = []
+        for is_table, block_text in blocks:
+            if is_table:
+                table_chunks = self._split_table_block(block_text, chunk_size)
+                if table_chunks is not None:
+                    chunks.extend(table_chunks)
+                    continue
+            chunks.extend(
+                await self._fallback_chunker.chunk(
+                    block_text, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+                )
+            )
+        return chunks
+
+    def _split_table_blocks(self, text: str) -> list[tuple[bool, str]] | None:
+        """Split text into alternating table and non-table blocks.
+
+        Args:
+            text: Markdown text to scan.
+
+        Returns:
+            list[tuple[bool, str]] | None: (is_table, block_text) pairs, or None
+            when the text contains no table.
+        """
+        lines = text.split("\n")
+        fences = self._find_fenced_code_ranges(text)
+        offsets: list[int] = []
+        offset = 0
+        for line in lines:
+            offsets.append(offset)
+            offset += len(line) + 1
+
+        def in_fence(index: int) -> bool:
+            pos = offsets[index]
+            return any(start <= pos < end for start, end in fences)
+
+        blocks: list[tuple[bool, str]] = []
+        text_lines: list[str] = []
+        found_table = False
+        i = 0
+        while i < len(lines):
+            if not in_fence(i) and self._is_table_start(lines, i, in_fence):
+                found_table = True
+                if text_lines:
+                    block_text = "\n".join(text_lines).strip("\n")
+                    if block_text:
+                        blocks.append((False, block_text))
+                    text_lines = []
+                table_lines = [lines[i], lines[i + 1]]
+                j = i + 2
+                while (
+                    j < len(lines)
+                    and not in_fence(j)
+                    and lines[j].strip()
+                    and "|" in lines[j]
+                    and not re.match(r"^#{1,6}(?!#)\s", lines[j])
+                ):
+                    table_lines.append(lines[j])
+                    j += 1
+                blocks.append((True, "\n".join(table_lines)))
+                i = j
+                continue
+            text_lines.append(lines[i])
+            i += 1
+
+        if not found_table:
+            return None
+        if text_lines:
+            block_text = "\n".join(text_lines).strip("\n")
+            if block_text:
+                blocks.append((False, block_text))
+        return blocks
+
+    @staticmethod
+    def _is_table_start(lines: list[str], index: int, in_fence) -> bool:
+        """Check whether a header and separator row pair starts a table.
+
+        Args:
+            lines: All lines of the text.
+            index: Candidate header line index.
+            in_fence: Callable reporting whether a line index is fenced code.
+
+        Returns:
+            bool: True when the pair looks like a Markdown table header.
+        """
+        if index + 1 >= len(lines) or in_fence(index) or in_fence(index + 1):
+            return False
+        header, separator = lines[index], lines[index + 1]
+        if "|" not in header or "|" not in separator:
+            return False
+        separator_cells = MarkdownChunker._split_table_row(separator)
+        if not separator_cells or any(
+            not re.fullmatch(r":?-+:?", cell) for cell in separator_cells
+        ):
+            return False
+        return len(MarkdownChunker._split_table_row(header)) == len(separator_cells)
+
+    @staticmethod
+    def _split_table_row(line: str) -> list[str]:
+        """Split one Markdown table row into stripped cells.
+
+        Args:
+            line: Raw table row line.
+
+        Returns:
+            list[str]: Cell contents without the outer pipes.
+        """
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            stripped = stripped[1:]
+        if stripped.endswith("|") and not stripped.endswith("\\|"):
+            stripped = stripped[:-1]
+        cells: list[str] = []
+        current: list[str] = []
+        escaped = False
+        for char in stripped:
+            if escaped:
+                current.append(char)
+                escaped = False
+            elif char == "\\":
+                current.append(char)
+                escaped = True
+            elif char == "|":
+                cells.append("".join(current).strip())
+                current = []
+            else:
+                current.append(char)
+        cells.append("".join(current).strip())
+        return cells
+
+    def _split_table_block(self, table_text: str, chunk_size: int) -> list[str] | None:
+        """Split a table block into chunks that repeat its header row.
+
+        Args:
+            table_text: Table block starting with the header and separator rows.
+            chunk_size: Maximum size of each chunk.
+
+        Returns:
+            list[str] | None: Chunks with the table header repeated, or None when
+            the table cannot be represented within the budget.
+        """
+        lines = table_text.split("\n")
+        header, separator = lines[0], lines[1]
+        prefix = f"{header}\n{separator}"
+        if len(prefix) > chunk_size:
+            return None
+        rows = lines[2:]
+        if not rows:
+            return [prefix]
+        available = chunk_size - len(prefix) - 1
+        if available <= len("|  |"):
+            return None
+
+        chunks: list[str] = []
+        current = [prefix]
+        current_len = len(prefix)
+        for row in rows:
+            row_len = len(row)
+            if len(prefix) + 1 + row_len <= chunk_size:
+                if current_len + 1 + row_len <= chunk_size:
+                    current.append(row)
+                    current_len += 1 + row_len
+                else:
+                    chunks.append("\n".join(current))
+                    current = [prefix, row]
+                    current_len = len(prefix) + 1 + row_len
+                continue
+            if len(current) > 1:
+                chunks.append("\n".join(current))
+            current = [prefix]
+            current_len = len(prefix)
+            row_lines = self._split_table_row_lines(row, available)
+            if row_lines is None:
+                return None
+            chunks.extend(f"{prefix}\n{row_line}" for row_line in row_lines)
+        if len(current) > 1:
+            chunks.append("\n".join(current))
+        return chunks or [prefix]
+
+    def _split_table_row_lines(self, row: str, available: int) -> list[str] | None:
+        """Split one oversized row into table lines that fit the available width.
+
+        Args:
+            row: Raw table row line.
+            available: Maximum width of a single row line.
+
+        Returns:
+            list[str] | None: Row lines preserving the table column count, or None
+            when even an empty row cannot fit.
+        """
+        cells = self._split_table_row(row)
+        count = len(cells)
+        if count == 0:
+            return None
+        base = 4 + 3 * (count - 1)
+        if base + 1 > available:
+            return None
+
+        def render(values: list[str]) -> str:
+            return "| " + " | ".join(values) + " |"
+
+        lines: list[str] = []
+        current = [""] * count
+        used = base
+        for index, value in enumerate(cells):
+            if not value:
+                continue
+            if used + len(value) <= available:
+                current[index] = value
+                used += len(value)
+                continue
+            if any(current) and available - used < 8:
+                lines.append(render(current))
+                current = [""] * count
+                used = base
+            if used + len(value) <= available:
+                current[index] = value
+                used += len(value)
+                continue
+            piece_size = available - used
+            if piece_size <= 0:
+                return None
+            for start in range(0, len(value), piece_size):
+                piece = value[start : start + piece_size]
+                if start + piece_size < len(value):
+                    row_cells = current.copy()
+                    row_cells[index] = piece
+                    lines.append(render(row_cells))
+                else:
+                    current[index] = piece
+                    used += len(piece)
+        if any(current):
+            lines.append(render(current))
+        return lines or None
 
     def _build_context_prefix(self, heading_path: list[str]) -> str:
         """构建标题路径前缀"""
